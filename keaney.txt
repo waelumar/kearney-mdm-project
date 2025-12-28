@@ -1,0 +1,431 @@
+import json
+import uuid
+from datetime import datetime
+from typing import Dict, List, Optional, Any
+from dataclasses import dataclass, asdict
+from enum import Enum
+import hashlib
+import re
+
+class DataQuality(Enum):
+    EXCELLENT = "excellent"
+    GOOD = "good"
+    FAIR = "fair"
+    POOR = "poor"
+
+class EntityType(Enum):
+    CUSTOMER = "customer"
+    CONTRACT = "contract"
+    SERVICE = "service"
+    FINANCIAL = "financial"
+    IT_ASSET = "it_asset"
+
+class RecordStatus(Enum):
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+    PENDING = "pending"
+    ARCHIVED = "archived"
+
+@dataclass
+class MasterRecord:
+    mdm_id: str
+    entity_type: EntityType
+    source_system: str
+    created_at: datetime
+    updated_at: datetime
+    status: RecordStatus
+    quality_score: float
+    data: Dict[str, Any]
+    metadata: Dict[str, Any]
+
+@dataclass
+class CustomerMaster(MasterRecord):
+    customer_name: str
+    customer_id: str
+    email: Optional[str]
+    phone: Optional[str]
+    segment: Optional[str]
+
+@dataclass
+class ContractMaster(MasterRecord):
+    contract_id: str
+    customer_mdm_id: str
+    start_date: datetime
+    end_date: datetime
+    value: float
+    status: str
+
+class MDMEngine:
+    
+    def __init__(self):
+        self.master_data = {}
+        self.duplicate_threshold = 0.85
+        
+    def generate_mdm_id(self, entity_type: EntityType) -> str:
+        prefix = entity_type.value.upper()[:3]
+        unique_id = str(uuid.uuid4())[:8]
+        return f"MDM-{prefix}-{unique_id}"
+    
+    def calculate_quality_score(self, data: Dict[str, Any]) -> float:
+        if not data:
+            return 0.0
+        
+        total_fields = len(data)
+        filled_fields = sum(1 for v in data.values() if v is not None and v != "")
+        completeness = filled_fields / total_fields
+        
+        validity_bonus = 0.0
+        if "email" in data and data["email"]:
+            if re.match(r'^[\w\.-]+@[\w\.-]+\.\w+$', str(data["email"])):
+                validity_bonus += 0.1
+        if "phone" in data and data["phone"]:
+            if re.match(r'^\+?[\d\s\-\(\)]+$', str(data["phone"])):
+                validity_bonus += 0.1
+        
+        return min(completeness + validity_bonus, 1.0)
+    
+    def standardize_data(self, raw_data: Dict[str, Any], entity_type: EntityType) -> Dict[str, Any]:
+        standardized = {}
+        
+        for key, value in raw_data.items():
+            if isinstance(value, str):
+                value = value.strip()
+                
+                if "email" in key.lower():
+                    value = value.lower()
+                
+                if "phone" in key.lower():
+                    value = re.sub(r'[^\d+]', '', value)
+                
+                if "name" in key.lower():
+                    value = value.title()
+            
+            standardized[key] = value
+        
+        return standardized
+    
+    def detect_duplicates(self, new_record: Dict[str, Any], entity_type: EntityType) -> Optional[str]:
+        entity_records = [r for r in self.master_data.values() 
+                         if r.entity_type == entity_type]
+        
+        for record in entity_records:
+            similarity = self._calculate_similarity(new_record, record.data)
+            if similarity > self.duplicate_threshold:
+                return record.mdm_id
+        
+        return None
+    
+    def _calculate_similarity(self, data1: Dict[str, Any], data2: Dict[str, Any]) -> float:
+        common_keys = set(data1.keys()) & set(data2.keys())
+        if not common_keys:
+            return 0.0
+        
+        matches = sum(1 for k in common_keys if data1.get(k) == data2.get(k))
+        return matches / len(common_keys)
+    
+    def create_master_record(self, raw_data: Dict[str, Any], 
+                           entity_type: EntityType, 
+                           source_system: str) -> MasterRecord:
+        standardized_data = self.standardize_data(raw_data, entity_type)
+        
+        duplicate_mdm_id = self.detect_duplicates(standardized_data, entity_type)
+        
+        if duplicate_mdm_id:
+            return self.merge_records(duplicate_mdm_id, standardized_data, source_system)
+        
+        mdm_id = self.generate_mdm_id(entity_type)
+        quality_score = self.calculate_quality_score(standardized_data)
+        
+        master_record = MasterRecord(
+            mdm_id=mdm_id,
+            entity_type=entity_type,
+            source_system=source_system,
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            status=RecordStatus.ACTIVE,
+            quality_score=quality_score,
+            data=standardized_data,
+            metadata={"source_systems": [source_system], "merge_count": 0}
+        )
+        
+        self.master_data[mdm_id] = master_record
+        return master_record
+    
+    def merge_records(self, mdm_id: str, new_data: Dict[str, Any], source_system: str) -> MasterRecord:
+        existing_record = self.master_data[mdm_id]
+        
+        merged_data = {**existing_record.data, **{k: v for k, v in new_data.items() if v}}
+        
+        existing_record.data = merged_data
+        existing_record.updated_at = datetime.now()
+        existing_record.quality_score = self.calculate_quality_score(merged_data)
+        existing_record.metadata["source_systems"].append(source_system)
+        existing_record.metadata["merge_count"] += 1
+        
+        return existing_record
+    
+    def get_master_record(self, mdm_id: str) -> Optional[MasterRecord]:
+        return self.master_data.get(mdm_id)
+    
+    def search_records(self, entity_type: Optional[EntityType] = None, 
+                      filters: Optional[Dict[str, Any]] = None) -> List[MasterRecord]:
+        results = list(self.master_data.values())
+        
+        if entity_type:
+            results = [r for r in results if r.entity_type == entity_type]
+        
+        if filters:
+            for key, value in filters.items():
+                results = [r for r in results if r.data.get(key) == value]
+        
+        return results
+
+class AIProcessor:
+    
+    def __init__(self):
+        self.categories = {
+            "customer_segment": ["enterprise", "mid-market", "smb", "startup"],
+            "priority": ["critical", "high", "medium", "low"],
+            "risk_level": ["high", "medium", "low"]
+        }
+    
+    def auto_categorize(self, record: MasterRecord) -> Dict[str, str]:
+        categories = {}
+        
+        if record.entity_type == EntityType.CUSTOMER:
+            data = record.data
+            
+            if "revenue" in data and data["revenue"]:
+                revenue = float(data["revenue"])
+                if revenue > 1000000:
+                    categories["segment"] = "enterprise"
+                elif revenue > 100000:
+                    categories["segment"] = "mid-market"
+                else:
+                    categories["segment"] = "smb"
+            
+            if record.quality_score > 0.9:
+                categories["priority"] = "high"
+            elif record.quality_score > 0.7:
+                categories["priority"] = "medium"
+            else:
+                categories["priority"] = "low"
+        
+        return categories
+    
+    def generate_summary(self, record: MasterRecord) -> str:
+        entity_name = record.entity_type.value.title()
+        quality = "excellent" if record.quality_score > 0.9 else "good" if record.quality_score > 0.7 else "fair"
+        
+        summary = f"{entity_name} record {record.mdm_id} with {quality} quality. "
+        summary += f"Created from {record.source_system}, "
+        summary += f"last updated {record.updated_at.strftime('%Y-%m-%d')}."
+        
+        return summary
+    
+    def detect_anomalies(self, record: MasterRecord) -> List[str]:
+        anomalies = []
+        
+        if record.quality_score < 0.5:
+            anomalies.append("Low data quality score - missing critical fields")
+        
+        if "email" in record.data and record.data["email"]:
+            if not re.match(r'^[\w\.-]+@[\w\.-]+\.\w+$', record.data["email"]):
+                anomalies.append("Invalid email format detected")
+        
+        days_old = (datetime.now() - record.updated_at).days
+        if days_old > 365:
+            anomalies.append(f"Record not updated in {days_old} days")
+        
+        return anomalies
+    
+    def extract_insights(self, records: List[MasterRecord]) -> Dict[str, Any]:
+        insights = {
+            "total_records": len(records),
+            "by_entity_type": {},
+            "quality_distribution": {"excellent": 0, "good": 0, "fair": 0, "poor": 0},
+            "average_quality": 0.0,
+            "anomaly_count": 0
+        }
+        
+        if not records:
+            return insights
+        
+        total_quality = 0
+        for record in records:
+            entity = record.entity_type.value
+            insights["by_entity_type"][entity] = insights["by_entity_type"].get(entity, 0) + 1
+            
+            total_quality += record.quality_score
+            if record.quality_score > 0.9:
+                insights["quality_distribution"]["excellent"] += 1
+            elif record.quality_score > 0.7:
+                insights["quality_distribution"]["good"] += 1
+            elif record.quality_score > 0.5:
+                insights["quality_distribution"]["fair"] += 1
+            else:
+                insights["quality_distribution"]["poor"] += 1
+            
+            if self.detect_anomalies(record):
+                insights["anomaly_count"] += 1
+        
+        insights["average_quality"] = total_quality / len(records)
+        
+        return insights
+
+class DataIngestionPipeline:
+    
+    def __init__(self, mdm_engine: MDMEngine, ai_processor: AIProcessor):
+        self.mdm_engine = mdm_engine
+        self.ai_processor = ai_processor
+        self.ingestion_log = []
+    
+    def ingest_from_source(self, source_data: List[Dict[str, Any]], 
+                          source_system: str,
+                          entity_type: EntityType) -> Dict[str, Any]:
+        results = {
+            "processed": 0,
+            "created": 0,
+            "merged": 0,
+            "errors": []
+        }
+        
+        for raw_record in source_data:
+            try:
+                existing_count = len(self.mdm_engine.master_data)
+                master_record = self.mdm_engine.create_master_record(
+                    raw_record, entity_type, source_system
+                )
+                
+                if len(self.mdm_engine.master_data) > existing_count:
+                    results["created"] += 1
+                else:
+                    results["merged"] += 1
+                
+                categories = self.ai_processor.auto_categorize(master_record)
+                master_record.metadata["ai_categories"] = categories
+                
+                anomalies = self.ai_processor.detect_anomalies(master_record)
+                if anomalies:
+                    master_record.metadata["anomalies"] = anomalies
+                
+                results["processed"] += 1
+                
+            except Exception as e:
+                results["errors"].append(f"Error processing record: {str(e)}")
+        
+        self.ingestion_log.append({
+            "timestamp": datetime.now(),
+            "source_system": source_system,
+            "results": results
+        })
+        
+        return results
+
+class DashboardAPI:
+    
+    def __init__(self, mdm_engine: MDMEngine, ai_processor: AIProcessor):
+        self.mdm_engine = mdm_engine
+        self.ai_processor = ai_processor
+    
+    def get_dashboard_summary(self) -> Dict[str, Any]:
+        all_records = list(self.mdm_engine.master_data.values())
+        insights = self.ai_processor.extract_insights(all_records)
+        
+        return {
+            "timestamp": datetime.now().isoformat(),
+            "metrics": insights,
+            "recent_updates": self._get_recent_updates(5),
+            "quality_alerts": self._get_quality_alerts()
+        }
+    
+    def _get_recent_updates(self, limit: int) -> List[Dict[str, Any]]:
+        records = sorted(
+            self.mdm_engine.master_data.values(),
+            key=lambda x: x.updated_at,
+            reverse=True
+        )[:limit]
+        
+        return [{
+            "mdm_id": r.mdm_id,
+            "entity_type": r.entity_type.value,
+            "updated_at": r.updated_at.isoformat(),
+            "quality_score": r.quality_score
+        } for r in records]
+    
+    def _get_quality_alerts(self) -> List[Dict[str, Any]]:
+        alerts = []
+        for record in self.mdm_engine.master_data.values():
+            anomalies = self.ai_processor.detect_anomalies(record)
+            if anomalies:
+                alerts.append({
+                    "mdm_id": record.mdm_id,
+                    "entity_type": record.entity_type.value,
+                    "anomalies": anomalies
+                })
+        return alerts
+
+def main():
+    
+    mdm_engine = MDMEngine()
+    ai_processor = AIProcessor()
+    pipeline = DataIngestionPipeline(mdm_engine, ai_processor)
+    dashboard = DashboardAPI(mdm_engine, ai_processor)
+    
+    crm_customers = [
+        {"customer_id": "C001", "name": "acme corp", "email": "contact@acme.com", "revenue": 1500000},
+        {"customer_id": "C002", "name": "techstart inc", "email": "hello@techstart.io", "revenue": 50000},
+    ]
+    
+    erp_customers = [
+        {"customer_id": "C001", "name": "Acme Corp", "phone": "+1-555-0100", "segment": "enterprise"},
+        {"customer_id": "C003", "name": "Global Systems", "email": "info@globalsys.com", "revenue": 750000},
+    ]
+    
+    print("Ingesting CRM data...")
+    crm_results = pipeline.ingest_from_source(crm_customers, "CRM_System", EntityType.CUSTOMER)
+    print(f"  Processed: {crm_results['processed']}, Created: {crm_results['created']}, Merged: {crm_results['merged']}")
+    
+    print("\nIngesting ERP data...")
+    erp_results = pipeline.ingest_from_source(erp_customers, "ERP_System", EntityType.CUSTOMER)
+    print(f"  Processed: {erp_results['processed']}, Created: {erp_results['created']}, Merged: {erp_results['merged']}")
+    
+    print("\n" + "="*60)
+    print("DASHBOARD SUMMARY")
+    print("="*60)
+    summary = dashboard.get_dashboard_summary()
+    
+    metrics = summary['metrics']
+    print(f"\nTotal Records: {metrics['total_records']}")
+    print(f"Average Quality Score: {metrics['average_quality']:.2f}")
+    print(f"Records with Anomalies: {metrics['anomaly_count']}")
+    
+    print("\nQuality Distribution:")
+    for quality, count in metrics['quality_distribution'].items():
+        print(f"  {quality.title()}: {count}")
+    
+    print("\nRecent Updates:")
+    for update in summary['recent_updates']:
+        print(f"  {update['mdm_id']} - {update['entity_type']} (Quality: {update['quality_score']:.2f})")
+    
+    if summary['quality_alerts']:
+        print("\nQuality Alerts:")
+        for alert in summary['quality_alerts']:
+            print(f"  {alert['mdm_id']}: {', '.join(alert['anomalies'])}")
+    
+    print("\n" + "="*60)
+    print("SEARCH EXAMPLE")
+    print("="*60)
+    enterprise_customers = mdm_engine.search_records(
+        entity_type=EntityType.CUSTOMER,
+        filters={"segment": "enterprise"}
+    )
+    print(f"\nFound {len(enterprise_customers)} enterprise customers")
+    
+    for customer in enterprise_customers:
+        summary = ai_processor.generate_summary(customer)
+        print(f"\n{summary}")
+        print(f"Data: {json.dumps(customer.data, indent=2)}")
+
+if __name__ == "__main__":
+    main()
